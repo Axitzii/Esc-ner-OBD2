@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#10131a">
+<title>Xterra Monitor — Prueba BLE</title>
+<style>
+:root{color-scheme:dark;--bg:#10131a;--panel:#1a202b;--line:#303a49;--muted:#9aa7b8;--accent:#d62d4f;--ok:#65c995;--bad:#ff7373}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#f2f4f7;font:16px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;padding:22px;max-width:720px;margin:auto}
+h1{font-size:24px;margin:4px 0}p{color:var(--muted);line-height:1.45}.sub{font-size:13px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px;margin:14px 0}
+button{width:100%;border:0;border-radius:12px;padding:15px;background:var(--accent);color:white;font-weight:700;font-size:16px;margin:6px 0}
+button.secondary{background:#303a49}button:disabled{opacity:.45}
+.status{font-weight:650;margin:8px 0}.ok{color:var(--ok)}.bad{color:var(--bad)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0b0e13;border:1px solid var(--line);border-radius:10px;padding:12px;min-height:110px;color:#dce5ef;font:13px ui-monospace,monospace}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.metric{background:#111720;border-radius:10px;padding:12px}.metric small{display:block;color:var(--muted)}.metric strong{font-size:24px}
+</style>
+</head>
+<body>
+<h1>XTERRA <span style="color:#d62d4f">MONITOR</span></h1>
+<p class="sub">Prueba de comunicación Bluetooth Low Energy · ELM327</p>
+<div class="card">
+  <div id="status" class="status">Estado: sin conectar</div>
+  <button id="connect">Buscar y conectar ELM327</button>
+  <button id="rpm" class="secondary" disabled>Leer RPM (010C)</button>
+  <button id="disconnect" class="secondary" disabled>Desconectar</button>
+  <p class="sub">Pon el switch en ON. Si Bluefy muestra un selector, elige el adaptador OBDII.</p>
+</div>
+<div class="card">
+  <div class="grid">
+    <div class="metric"><small>RPM</small><strong id="rpmValue">—</strong></div>
+    <div class="metric"><small>Adaptador</small><strong id="adapter" style="font-size:16px">—</strong></div>
+  </div>
+</div>
+<div class="card">
+  <b>Registro de comunicación</b>
+  <pre id="log">Esperando conexión…</pre>
+</div>
+<script>
+(() => {
+  const UUID = {
+    service: '0000fff0-0000-1000-8000-00805f9b34fb',
+    write: '0000fff2-0000-1000-8000-00805f9b34fb',
+    notify: '0000fff1-0000-1000-8000-00805f9b34fb'
+  };
+  let device=null, server=null, tx=null, rx=null, buffer='', pending=null;
+  const $=id=>document.getElementById(id);
+  function log(s){$('log').textContent += '\n'+s; $('log').scrollTop=$('log').scrollHeight;}
+  function status(s,kind=''){ $('status').textContent='Estado: '+s; $('status').className='status '+kind; }
+  function onData(e){
+    const chunk=new TextDecoder().decode(e.target.value);
+    buffer += chunk;
+    if(buffer.includes('>') && pending){ pending(buffer); pending=null; }
+  }
+  async function command(cmd, timeout=6000){
+    if(!tx||!rx) throw new Error('No hay conexión ELM activa');
+    buffer='';
+    log('> '+cmd);
+    const result = new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{if(pending){pending=null;reject(new Error('Tiempo de espera agotado para '+cmd));}},timeout);
+      pending=(data)=>{clearTimeout(timer);resolve(data.replace(/>/g,'').trim());};
+    });
+    await tx.writeValue(new TextEncoder().encode(cmd+'\r'));
+    const raw=await result;
+    log(raw || '(respuesta vacía)');
+    return raw;
+  }
+  function decodeRPM(raw){
+    const hex=raw.replace(/[^0-9a-f]/gi,'').toUpperCase();
+    const m=hex.match(/410C([0-9A-F]{4})/);
+    if(!m) return null;
+    return (parseInt(m[1].slice(0,2),16)*256+parseInt(m[1].slice(2),16))/4;
+  }
+  async function connect(){
+    if(!navigator.bluetooth){status('Web Bluetooth no está disponible en este navegador','bad');log('navigator.bluetooth no existe. Abre esta página en Bluefy mediante HTTPS.');return;}
+    try{
+      $('connect').disabled=true;
+      status('buscando adaptador…');
+      device=await navigator.bluetooth.requestDevice({
+        acceptAllDevices:true,
+        optionalServices:[UUID.service,'generic_access','device_information']
+      });
+      device.addEventListener('gattserverdisconnected',()=>{
+        status('desconectado','bad');$('adapter').textContent='—';$('rpm').disabled=true;$('disconnect').disabled=true;$('connect').disabled=false;tx=null;rx=null;
+      });
+      status('conectando a '+(device.name||'ELM327')+'…');
+      server=await device.gatt.connect();
+      const services=await server.getPrimaryServices();
+      log('Servicios detectados: '+services.map(s=>s.uuid).join(', '));
+      for(const s of services){
+        const chars=await s.getCharacteristics();
+        for(const c of chars){
+          if(c.uuid===UUID.write) tx=c;
+          if(c.uuid===UUID.notify) rx=c;
+        }
+      }
+      if(!tx||!rx){
+        throw new Error('No se encontraron FFF2 (escritura) y FFF1 (notificaciones). Servicios/UUID detectados: '+services.map(s=>s.uuid).join(', '));
+      }
+      await rx.startNotifications();
+      rx.addEventListener('characteristicvaluechanged',onData);
+      $('adapter').textContent=device.name||'ELM327';
+      $('rpm').disabled=false;$('disconnect').disabled=false;
+      status('BLE conectado','ok');
+      await new Promise(r=>setTimeout(r,500));
+      for(const c of ['ATZ','ATI','ATE0','ATL0','ATS0','ATSP0','ATDP']){
+        try{await command(c,8000);}catch(e){log('Aviso '+c+': '+e.message);}
+      }
+      status('adaptador conectado; prueba RPM','ok');
+    }catch(e){
+      status('falló la conexión','bad');log('ERROR: '+e.message);
+      if(device?.gatt?.connected) device.gatt.disconnect();
+      $('connect').disabled=false;
+    }
+  }
+  $('connect').addEventListener('click',connect);
+  $('rpm').addEventListener('click',async()=>{
+    try{
+      const raw=await command('010C');
+      const rpm=decodeRPM(raw);
+      if(rpm===null){$('rpmValue').textContent='N/D';log('No se encontró respuesta 410Cxxxx.');}
+      else $('rpmValue').textContent=Math.round(rpm).toLocaleString('es-MX');
+    }catch(e){log('ERROR RPM: '+e.message);}
+  });
+  $('disconnect').addEventListener('click',()=>{if(device?.gatt?.connected)device.gatt.disconnect();});
+})();
+</script>
+</body>
+</html>
